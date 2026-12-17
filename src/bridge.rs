@@ -286,8 +286,9 @@ async fn proxy_stream(settings: &Settings) -> Result<ProxyStream> {
 async fn upstream(
     settings: &Settings,
     websocket: &crate::config::WebSocketConfig,
+    handshake_timeout: Duration,
 ) -> Result<WebSocketStream<UpstreamStream>> {
-    timeout(Duration::from_millis(websocket.connect_timeout_ms), async {
+    timeout(handshake_timeout, async {
         let stream: UpstreamStream = match settings.config.transport {
             Transport::Proxy => Box::new(proxy_stream(settings).await?),
             Transport::Socket => {
@@ -402,7 +403,12 @@ async fn connection(
     )
     .await
     .context("WebSocket handshake timed out")??;
-    let upstream = upstream(&settings, &websocket).await?;
+    let upstream = upstream(
+        &settings,
+        &websocket,
+        Duration::from_millis(websocket.connect_timeout_ms),
+    )
+    .await?;
     let (mut upstream_write, mut upstream_read) = upstream.split();
     let (mut downstream_write, mut downstream_read) = downstream.split();
     // Independent pumps prevent a slow receiver from blocking reads in the
@@ -442,13 +448,35 @@ where
     Ok(())
 }
 
+#[derive(Default)]
+struct ProbeHealth {
+    ready: bool,
+    failures: u32,
+}
+
+impl ProbeHealth {
+    fn record(&mut self, success: bool, threshold: u32) {
+        if success {
+            self.failures = 0;
+            self.ready = true;
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            if self.failures >= threshold {
+                self.ready = false;
+            }
+        }
+    }
+}
+
 async fn probe(settings: &Settings) -> Result<()> {
     let websocket = &settings.config.websocket;
-    let mut ws = upstream(settings, websocket).await?;
+    let probe_timeout = Duration::from_millis(settings.config.probe_timeout_ms);
+    let mut ws = upstream(settings, websocket, probe_timeout).await?;
     // The successful opening handshake establishes readiness. Some Codex
     // proxies leave stdout open after a close frame, so connection cleanup
     // must not turn a reachable daemon into an unhealthy upstream.
-    let cleanup = timeout(Duration::from_millis(websocket.connect_timeout_ms), async {
+    let cleanup_budget = probe_timeout.min(Duration::from_millis(settings.config.poll_interval_ms));
+    let cleanup = timeout(cleanup_budget, async {
         ws.close(None).await?;
         // Allow a graceful close where supported, then drop/reap the proxy.
         let _ = ws.next().await;
@@ -644,14 +672,25 @@ pub async fn run(settings: Settings, mut shutdown: watch::Receiver<bool>) -> Res
             health_settings.config.poll_interval_ms,
         ));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let threshold = health_settings.config.probe_failure_threshold;
+        let mut health = ProbeHealth::default();
         loop {
             ticker.tick().await;
-            let health = probe(&health_settings).await;
-            daemon_tx.send_replace(crate::daemon::State::from_probe(&health));
-            if let Err(error) = &health {
-                tracing::debug!(%error, "Codex upstream probe failed");
+            let result = probe(&health_settings).await;
+            health.record(result.is_ok(), threshold);
+            // Keep startup detection immediate, but don't restart a live
+            // daemon in response to an isolated failed handshake.
+            if result.is_ok() || !health.ready {
+                daemon_tx.send_replace(crate::daemon::State::from_probe(&result));
             }
-            if health_tx.send(health.is_ok()).is_err() {
+            if let Err(error) = &result {
+                if health.failures == 1 || health.failures == threshold {
+                    tracing::warn!(%error, failures = health.failures, threshold, "Codex upstream probe failed");
+                } else {
+                    tracing::debug!(%error, failures = health.failures, "Codex upstream probe failed");
+                }
+            }
+            if health_tx.send(health.ready).is_err() {
                 break;
             }
         }
@@ -684,8 +723,9 @@ pub async fn run(settings: Settings, mut shutdown: watch::Receiver<bool>) -> Res
                     let was_ready = ready.swap(is_ready, Ordering::AcqRel);
                     if is_ready && !was_ready { tracing::info!(%url, "Codex upstream ready"); }
                     if !is_ready && was_ready {
-                        tracing::warn!("Codex upstream unavailable; waiting for recovery");
-                        tasks.abort_all();
+                        // Probes use a separate connection. Existing relays own
+                        // their streams and can keep working during an outage.
+                        tracing::warn!("Codex upstream unavailable, pausing new sessions");
                     }
                     environment_tx.send_replace(is_ready);
                     write_status(&settings, &url, is_ready, &named_status(&endpoints, is_ready))?;
@@ -772,4 +812,28 @@ pub fn show_status(settings: &Settings) -> Result<()> {
         bail!("bridge is not running (status is from its previous run)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProbeHealth;
+
+    #[test]
+    fn readiness_requires_success_and_counts_only_consecutive_failures() {
+        let mut health = ProbeHealth::default();
+        for (success, expected) in [
+            (false, false),
+            (true, true),
+            (false, true),
+            (true, true),
+            (false, true),
+            (false, false),
+            (true, true),
+        ] {
+            health.record(success, 2);
+            assert_eq!(health.ready, expected);
+        }
+        health.record(false, 1);
+        assert!(!health.ready);
+    }
 }

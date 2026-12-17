@@ -117,7 +117,9 @@ auto_start_codex_app_server_daemon = false  # Start an unavailable daemon; disab
 # Optional; omit to find Codex on PATH or in common installation locations
 # codex_path = "/absolute/path/to/codex"
 
-poll_interval_ms = 2000         # Upstream health check interval; at least 100 ms
+poll_interval_ms = 2000         # Probe interval, minimum 100 ms
+probe_timeout_ms = 10000        # Probe connection and handshake timeout, minimum 100 ms
+probe_failure_threshold = 3     # Consecutive failures before pausing new sessions, minimum 1
 
 # Use a state directory dedicated to this program
 # state_dir = "~/.local/state/codex-app-server-bridge"
@@ -135,7 +137,11 @@ publish_codex_app_server_ws_url_environment = false  # Disabled by default; true
 # auth_token = "replace-with-a-long-random-token"
 ```
 
-The default WebSocket listener uses the `[websocket]` table. Before upgrading a configuration that has top-level `host`, `port`, `connect_timeout_ms`, `max_connections`, `max_message_size`, or `publish_codex_app_server_ws_url_environment`, move those fields into `[websocket]`; the old locations are rejected and are not migrated automatically. Keep `poll_interval_ms`, transport, daemon, and path settings at the top level, before `[websocket]`.
+All listeners share the three top-level probe settings above. The bridge starts with `ready=false`. A successful probe enables new sessions and resets the failure count. At the failure threshold the bridge sets `ready=false` and returns HTTP 503 to new authorized clients. Existing sessions keep forwarding traffic while their own upstream connections work. Probes run one at a time and use their own timeout. Each listener's `connect_timeout_ms` still applies to client connections.
+
+Use `codex-app-server-bridge config set probe_failure_threshold 5` to change the threshold, then restart the service. Omitted settings use the defaults shown above.
+
+The default WebSocket listener uses the `[websocket]` table. Before upgrading a configuration that has top-level `host`, `port`, `connect_timeout_ms`, `max_connections`, `max_message_size`, or `publish_codex_app_server_ws_url_environment`, move those fields into `[websocket]`. The old locations are rejected and are not migrated automatically. Keep health checks, transport, daemon, and path settings at the top level, before `[websocket]`.
 
 Add named listeners with `[websockets.<name>]`. Names must be nonempty and cannot contain dots or control characters:
 

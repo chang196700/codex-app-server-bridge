@@ -20,7 +20,11 @@ transport = "proxy"
 auto_start_codex_app_server_daemon = false
 # Optional Codex executable; otherwise discover it from PATH/common install locations.
 # codex_path = "/absolute/path/to/codex"
+# Upstream health checks are shared by all listeners.
 poll_interval_ms = 2000
+probe_timeout_ms = 10000
+# Stop accepting new sessions after this many consecutive failed checks.
+probe_failure_threshold = 3
 # Runtime state and shell environment exports live here.
 # state_dir = "~/.local/state/codex-app-server-bridge"
 
@@ -66,6 +70,8 @@ pub struct Config {
     pub state_dir: Option<PathBuf>,
     pub windows_user_sid: Option<String>,
     pub poll_interval_ms: u64,
+    pub probe_timeout_ms: u64,
+    pub probe_failure_threshold: u32,
     pub websocket: WebSocketConfig,
     #[serde(default)]
     pub websockets: BTreeMap<String, NamedWebSocketConfig>,
@@ -138,6 +144,8 @@ impl Default for Config {
             state_dir: None,
             windows_user_sid: None,
             poll_interval_ms: 2000,
+            probe_timeout_ms: 10000,
+            probe_failure_threshold: 3,
             websocket: WebSocketConfig::default(),
             websockets: BTreeMap::new(),
         }
@@ -282,6 +290,12 @@ impl Settings {
         }
         if config.poll_interval_ms < 100 {
             bail!("poll_interval_ms must be at least 100");
+        }
+        if config.probe_timeout_ms < 100 {
+            bail!("probe_timeout_ms must be at least 100");
+        }
+        if config.probe_failure_threshold == 0 {
+            bail!("probe_failure_threshold must be at least 1");
         }
         let mut fixed_endpoints = BTreeMap::new();
         if config.websocket.port != 0 {
@@ -717,4 +731,34 @@ pub fn private_dir(path: &Path) -> Result<()> {
     }
     builder.create(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn existing_listener_timeouts_are_independent_of_probe_defaults() {
+        let config: Config = toml::from_str("[websocket]\nconnect_timeout_ms = 1500").unwrap();
+        assert_eq!(config.websocket.connect_timeout_ms, 1500);
+        assert_eq!(config.poll_interval_ms, 2000);
+        assert_eq!(config.probe_timeout_ms, 10000);
+        assert_eq!(config.probe_failure_threshold, 3);
+    }
+
+    #[test]
+    fn validate_probe_settings() {
+        let home = tempfile::tempdir().unwrap();
+        for (key, minimum) in [
+            ("poll_interval_ms", 100),
+            ("probe_timeout_ms", 100),
+            ("probe_failure_threshold", 1),
+        ] {
+            let config: Config = toml::from_str(&format!("{key} = {minimum}")).unwrap();
+            config.validate(Some(home.path())).unwrap();
+            let invalid: Config = toml::from_str(&format!("{key} = {}", minimum - 1)).unwrap();
+            let error = invalid.validate(Some(home.path())).unwrap_err();
+            assert!(error.to_string().contains(key));
+        }
+    }
 }

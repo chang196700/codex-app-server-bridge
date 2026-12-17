@@ -118,6 +118,8 @@ auto_start_codex_app_server_daemon = false  # daemon 未运行时自动启动，
 # codex_path = "/absolute/path/to/codex"
 
 poll_interval_ms = 2000         # 上游健康检查间隔，至少 100 毫秒
+probe_timeout_ms = 10000        # 探测连接及握手超时，至少 100 毫秒
+probe_failure_threshold = 3     # 暂停接收新会话前的连续失败次数，至少 1 次
 
 # 必须使用本程序专用的状态目录
 # state_dir = "~/.local/state/codex-app-server-bridge"
@@ -135,7 +137,11 @@ publish_codex_app_server_ws_url_environment = false  # 默认关闭；设为 tru
 # auth_token = "replace-with-a-long-random-token"
 ```
 
-默认 WebSocket 监听使用 `[websocket]` 表。升级前，如果已有配置在顶层使用 `host`、`port`、`connect_timeout_ms`、`max_connections`、`max_message_size` 或 `publish_codex_app_server_ws_url_environment`，请先将这些字段移入 `[websocket]`；新版本会拒绝旧的顶层字段，不会自动迁移。`poll_interval_ms`、传输方式、daemon 和路径配置仍放在顶层，写在 `[websocket]` 之前。
+所有监听端口共享上面三个顶层健康检查参数。桥接启动时为 `ready=false`。探测成功一次就允许新会话接入，并清零失败计数。连续失败达到阈值后，桥接将 `ready` 设为 `false`，向通过鉴权的新连接返回 HTTP 503。已有会话只要自身的上游连接可用，就会继续收发消息。健康检查逐次执行，使用独立的超时设置。各端口的 `connect_timeout_ms` 仍用于客户端连接。
+
+可执行 `codex-app-server-bridge config set probe_failure_threshold 5` 修改阈值，然后重启服务使配置生效。未填写的选项使用上面的默认值。
+
+默认 WebSocket 监听使用 `[websocket]` 表。升级前，如果已有配置在顶层使用 `host`、`port`、`connect_timeout_ms`、`max_connections`、`max_message_size` 或 `publish_codex_app_server_ws_url_environment`，请先将这些字段移入 `[websocket]`。新版本会拒绝旧的顶层字段，不会自动迁移。健康检查、传输方式、daemon 和路径配置仍放在顶层，写在 `[websocket]` 之前。
 
 使用 `[websockets.<name>]` 添加具名监听。名称不能为空，也不能包含点号或控制字符：
 
