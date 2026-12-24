@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9](https://github.com/chang196700/codex-app-server-bridge/compare/v0.1.8...v0.1.9) - 2026-12-24
+
+### Added
+
+- add codex-shim for stdio clients, managed app-server mode and optional desktop tool pipes
+
 ## [0.1.8](https://github.com/chang196700/codex-app-server-bridge/compare/v0.1.7...v0.1.8) - 2026-12-17
 
 ### Fixed
