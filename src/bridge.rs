@@ -1,8 +1,8 @@
 use crate::{
     codex_path,
-    config::{Settings, Transport, private_dir},
+    config::{AppServerMode, Settings, Transport, private_dir},
     environment::Publisher,
-    socket,
+    managed, shim, socket, tools_pipe,
 };
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
@@ -44,6 +44,7 @@ struct Status<'a> {
     ready: bool,
     url: &'a str,
     transport: Transport,
+    app_server_mode: AppServerMode,
     codex_path: Option<&'a std::path::Path>,
     socket_path: Option<&'a std::path::Path>,
     updated_at_unix: u64,
@@ -132,6 +133,7 @@ fn write_status(
         ready,
         url,
         transport: settings.config.transport,
+        app_server_mode: settings.config.app_server_mode,
         codex_path: settings.config.codex_path.as_deref(),
         socket_path: settings.socket_path.as_deref(),
         updated_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -158,10 +160,10 @@ struct ProxyStream {
     child: Option<Child>,
 }
 
-trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> IoStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
-type UpstreamStream = Box<dyn IoStream>;
+pub(crate) type UpstreamStream = Box<dyn IoStream>;
 
 impl ProxyStream {
     fn new(reader: ChildStdout, writer: ChildStdin, child: Child) -> Self {
@@ -254,6 +256,7 @@ async fn proxy_stream(settings: &Settings) -> Result<ProxyStream> {
     }
     command
         .args(["app-server", "proxy"])
+        .env("CODEX_CLI_PATH", &executable)
         .env("CODEX_HOME", &settings.codex_home)
         .env("HOME", &settings.user_home)
         // The bridge owns publication of this value. Do not let a proxy
@@ -283,20 +286,24 @@ async fn proxy_stream(settings: &Settings) -> Result<ProxyStream> {
     Ok(ProxyStream::new(reader, writer, child))
 }
 
-async fn upstream(
+pub(crate) async fn upstream(
     settings: &Settings,
     websocket: &crate::config::WebSocketConfig,
     handshake_timeout: Duration,
 ) -> Result<WebSocketStream<UpstreamStream>> {
     timeout(handshake_timeout, async {
-        let stream: UpstreamStream = match settings.config.transport {
-            Transport::Proxy => Box::new(proxy_stream(settings).await?),
-            Transport::Socket => {
-                let socket_path = settings
-                    .socket_path
-                    .as_deref()
-                    .context("socket transport has no resolved socket_path")?;
-                Box::new(socket::connect(socket_path).await?)
+        let stream: UpstreamStream = if settings.config.app_server_mode == AppServerMode::Managed {
+            Box::new(managed::connect(&settings.user_home).await?)
+        } else {
+            match settings.config.transport {
+                Transport::Proxy => Box::new(proxy_stream(settings).await?),
+                Transport::Socket => {
+                    let socket_path = settings
+                        .socket_path
+                        .as_deref()
+                        .context("socket transport has no resolved socket_path")?;
+                    Box::new(socket::connect(socket_path).await?)
+                }
             }
         };
         let (websocket, _) =
@@ -498,45 +505,82 @@ async fn probe(settings: &Settings) -> Result<()> {
 async fn environment_worker(
     settings: Arc<Settings>,
     url: String,
+    shim_path: Option<std::path::PathBuf>,
     mut desired: watch::Receiver<bool>,
 ) -> Result<()> {
-    if !settings
+    let publish_url = settings
         .config
         .websocket
-        .publish_codex_app_server_ws_url_environment
-    {
-        return Ok(());
-    }
+        .publish_codex_app_server_ws_url_environment;
+    let publish_shim = settings.config.publish_shim_codex_cli_path_environment;
     let mut publisher = Publisher::new(
         settings.user_home.clone(),
         settings.state_dir.clone(),
         settings.config.windows_user_sid.clone(),
     );
-    let mut published = false;
+    if !publish_url && !publish_shim {
+        // Recover ownership records from a previous crashed/older run even
+        // when publication is now disabled.  Cleanup remains conditional on
+        // the value still matching what this bridge recorded.
+        return publisher.clear();
+    }
+    let mut published_url = false;
+    let mut published_shim = false;
     loop {
         let ready = *desired.borrow_and_update();
         let current_url = url.clone();
-        (publisher, published) = tokio::task::spawn_blocking(move || {
-            let result = if ready {
-                if published {
-                    publisher.refresh_session();
-                    Ok(())
-                } else {
-                    publisher.publish(&current_url)
+        let current_shim = shim_path.clone();
+        let desired_url = publish_url && ready;
+        let desired_shim = publish_shim && current_shim.is_some();
+        let (next_publisher, next_url, next_shim) = tokio::task::spawn_blocking(move || {
+            let mut error = None;
+            if desired_url {
+                if !published_url {
+                    if let Err(next_error) = publisher.publish(&current_url) {
+                        error = Some(next_error);
+                    } else {
+                        published_url = true;
+                    }
                 }
             } else {
-                publisher.clear()
-            };
-            match result {
-                Ok(()) => published = ready,
-                Err(error) => tracing::warn!(%error, "environment update failed; will retry"),
+                if let Err(next_error) = publisher.clear_url() {
+                    error = Some(next_error);
+                }
+                published_url = false;
             }
-            (publisher, published)
+            if desired_shim {
+                if !published_shim {
+                    if let Some(path) = current_shim.as_deref()
+                        && let Err(next_error) = publisher.publish_shim_codex_cli_path(path)
+                    {
+                        error.get_or_insert(next_error);
+                    } else {
+                        published_shim = true;
+                    }
+                }
+            } else {
+                if let Err(next_error) = publisher.clear_shim_codex_cli_path() {
+                    error.get_or_insert(next_error);
+                }
+                published_shim = false;
+            }
+            if error.is_none() {
+                publisher.refresh_session();
+            }
+            if let Some(error) = error {
+                tracing::warn!(%error, "environment update failed; will retry");
+            }
+            (publisher, published_url, published_shim)
         })
         .await
         .context("environment worker panicked")?;
-        if desired.changed().await.is_err() {
-            break;
+        publisher = next_publisher;
+        published_url = next_url;
+        published_shim = next_shim;
+        match timeout(Duration::from_secs(5), desired.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => continue,
         }
     }
     tokio::task::spawn_blocking(move || publisher.clear())
@@ -646,9 +690,40 @@ pub async fn run(settings: Settings, mut shutdown: watch::Receiver<bool>) -> Res
         .context("default WebSocket endpoint was not bound")?;
     let address = default_endpoint.address;
     let url = format!("ws://{address}/");
+    let shim_path = if settings.config.shim_bin {
+        Some(shim::ensure_shim(
+            &settings.user_home,
+            &settings.config_path,
+        )?)
+    } else {
+        None
+    };
+    if settings.config.publish_shim_codex_cli_path_environment && shim_path.is_none() {
+        tracing::warn!(
+            "publish_shim_codex_cli_path_environment is enabled but shim_bin is disabled; skipping CODEX_CLI_PATH publication"
+        );
+    }
+    let pipe_bridge = if settings.config.codex_app_pipes_proxy {
+        let directory = tools_pipe::directory(&settings.user_home);
+        match tools_pipe::start(directory).await {
+            Ok(handle) => Some(handle),
+            Err(error) if cfg!(target_os = "linux") => {
+                tracing::warn!(%error, "codex app tool pipe proxy is unsupported on Linux; continuing without it");
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     let named_urls = named_status(&endpoints, false);
     let ready = Arc::new(AtomicBool::new(false));
     let settings = Arc::new(settings);
+    let managed_server = if settings.config.app_server_mode == AppServerMode::Managed {
+        Some(managed::start(settings.clone()).await?)
+    } else {
+        None
+    };
     let mut tasks = JoinSet::new();
     let mut accepts = futures_util::stream::FuturesUnordered::new();
     for (index, endpoint) in endpoints.iter().enumerate() {
@@ -661,6 +736,7 @@ pub async fn run(settings: Settings, mut shutdown: watch::Receiver<bool>) -> Res
     let environment_task = tokio::spawn(environment_worker(
         settings.clone(),
         url.clone(),
+        shim_path.clone(),
         environment_rx,
     ));
     let (health_tx, mut health_rx) = watch::channel(false);
@@ -699,9 +775,14 @@ pub async fn run(settings: Settings, mut shutdown: watch::Receiver<bool>) -> Res
         Transport::Proxy => "proxy",
         Transport::Socket => "socket",
     };
+    let app_server_mode = match settings.config.app_server_mode {
+        AppServerMode::Managed => "managed",
+        AppServerMode::Daemon => "daemon",
+    };
     tracing::info!(
         %url,
         transport = transport_name,
+        app_server_mode,
         codex = ?settings.config.codex_path,
         "listening; waiting for Codex upstream"
     );
@@ -778,6 +859,12 @@ pub async fn run(settings: Settings, mut shutdown: watch::Receiver<bool>) -> Res
         .await
         .context("environment task panicked")
         .and_then(|result| result);
+    if let Some(pipe_bridge) = pipe_bridge {
+        pipe_bridge.shutdown().await?;
+    }
+    if let Some(managed_server) = managed_server {
+        managed_server.shutdown().await?;
+    }
     let state_result = write_status(&settings, &url, false, &named_status(&endpoints, false));
     result?;
     cleanup?;

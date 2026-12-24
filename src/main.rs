@@ -4,8 +4,11 @@ mod config;
 mod config_command;
 mod daemon;
 mod environment;
+mod managed;
 mod service;
+mod shim;
 mod socket;
+mod tools_pipe;
 mod update;
 mod update_replace;
 
@@ -139,6 +142,9 @@ fn run(
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = shim::dispatch_if_shim()? {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     if let Some(Command::Config { action }) = &cli.command {
         return config_command::run(action, cli.config.as_deref(), cli.user_home.as_deref());
@@ -332,9 +338,14 @@ fn main() -> Result<()> {
             }
             if matches!(action, service::Action::Install) {
                 let detected_codex_path = if settings.config.transport == config::Transport::Proxy
+                    || settings.config.app_server_mode == config::AppServerMode::Managed
                     || settings.config.auto_start_codex_app_server_daemon
+                    || settings.config.shim_bin
+                    || settings.config.codex_app_pipes_proxy
                 {
-                    if settings.config.auto_start_codex_app_server_daemon {
+                    if settings.config.app_server_mode == config::AppServerMode::Daemon
+                        && settings.config.auto_start_codex_app_server_daemon
+                    {
                         daemon::check_launch_context()?;
                     }
                     Some(codex_path::resolve(

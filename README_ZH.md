@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-使用 Rust 将 Codex app-server 暴露为 `ws://127.0.0.1:<端口>/`。默认情况下，每个 WebSocket 客户端对应一个 `codex app-server proxy` 子进程，桥接通过 WebSocket 转发 proxy 的 STDIO 字节流，因此不依赖 Codex 的 control socket 路径。也可以选择 `socket` 直连传输以兼容旧方式。可选开启自动设置用户环境变量 `CODEX_APP_SERVER_WS_URL`，默认关闭。
+使用 Rust 将 Codex app-server 暴露为 `ws://127.0.0.1:<端口>/`。默认 `app_server_mode = "daemon"` 时，每个 WebSocket 客户端对应一个 `codex app-server proxy` 子进程，桥接通过 WebSocket 转发 proxy 的 STDIO 字节流，因此不依赖 Codex 的 control socket 路径。设置 `app_server_mode = "managed"` 后，由桥接启动 `codex app-server --listen unix://...` 并监督固定的 `~/.codex-app-server-bridge/codex-app-server-managed.sock`。该方式保留 Codex 原生 WebSocket framing，并支持独立的客户端会话。也可以选择 `socket` 直连传输以兼容 daemon 方式。可选开启自动设置用户环境变量 `CODEX_APP_SERVER_WS_URL`，默认关闭。
 
 支持 Windows、macOS 和 Linux；支持多个 WebSocket 监听、固定端口、动态端口，以及后台服务或登录启动。可选开启在 Codex app-server daemon 未运行时自动启动，默认关闭。默认 proxy 模式下由 Codex 负责发现和管理 control endpoint。
 
@@ -110,10 +110,17 @@ codex-app-server-bridge --config /path/to/bridge.toml run
 # 只有需要直接兼容 control socket 时才设置为 socket。
 transport = "proxy"
 
+# 上游生命周期："daemon" 保持现有 Codex daemon 行为，"managed" 由桥接启动
+# `codex app-server --listen unix://...`；默认值为 "daemon"。
+app_server_mode = "daemon"
+
 # 仅当 transport = "socket" 时使用；默认派生自 codex_home
 # socket_path = "~/.codex/app-server-control/app-server-control.sock"
 
 auto_start_codex_app_server_daemon = false  # daemon 未运行时自动启动，默认关闭
+shim_bin = false                             # 创建 codex-shim 可执行文件，默认关闭
+codex_app_pipes_proxy = false                # 转发 ChatGPT 浏览器/电脑工具管道，默认关闭
+publish_shim_codex_cli_path_environment = false # 为 shim 客户端发布 CODEX_CLI_PATH，默认关闭
 # 可选；省略时从 PATH 和常见安装位置自动检测 Codex
 # codex_path = "/absolute/path/to/codex"
 
@@ -167,7 +174,8 @@ port = 0
 | 配置文件 | `--config`；否则 `--user-home` 或操作系统当前用户主目录下的 `.codex-app-server-bridge/config.toml` |
 | 用户主目录 | `--user-home` → TOML `user_home` → 操作系统当前用户主目录 |
 | Codex 目录 | `--codex-home` → TOML `codex_home` → 环境变量 `CODEX_HOME` → 所选用户主目录下的 `.codex` |
-| 上游传输 | TOML `transport` → `proxy`（通过 Codex `app-server proxy` 的 STDIO） |
+| app-server 模式 | TOML `app_server_mode` → 默认 `daemon`；`managed` 由桥接监督 Unix socket app-server |
+| 上游传输 | daemon 模式下 TOML `transport` → `proxy`（通过 Codex `app-server proxy` 的 STDIO） |
 | socket 路径 | 仅 `transport = "socket"` 时使用；TOML `socket_path` → `<codex_home>/app-server-control/app-server-control.sock` |
 | Codex 执行文件 | TOML `codex_path` → 从 `PATH` 和常见安装位置自动检测 |
 | 默认监听端口 | `--port` → TOML `websocket.port` → `0`；具名监听使用各自的 `websockets.<name>.port` |
@@ -186,6 +194,7 @@ codex-app-server-bridge config get websockets.tools.port
 codex-app-server-bridge config set websockets.tools.auth_token_file '~/.codex-app-server-bridge/tools.token'
 codex-app-server-bridge config get websockets.tools.auth_token_file
 codex-app-server-bridge config set transport proxy
+codex-app-server-bridge config set app_server_mode managed
 codex-app-server-bridge config set socket_path '~/.codex/app-server-control/app-server-control.sock'
 codex-app-server-bridge config get auto_start_codex_app_server_daemon
 codex-app-server-bridge config get codex_path
@@ -250,6 +259,15 @@ token 不会写入 WebSocket URL、运行状态或发布的环境变量。`CODEX
 
 ## 自动启动 Codex daemon
 
+默认 `app_server_mode = "daemon"` 保持现有行为：WebSocket 连接通过配置的
+proxy 或 control socket 访问 Codex，`auto_start_codex_app_server_daemon` 可选地
+启动独立的 Codex daemon。设置 `app_server_mode = "managed"` 后，桥接自己管理
+app-server：启动 `codex app-server --listen unix://...`，并监督固定的
+`~/.codex-app-server-bridge/codex-app-server-managed.sock`。该方式保留 Codex
+原生 WebSocket framing，并支持独立的客户端会话。桥接停止时子进程退出并清理
+socket。managed 模式下由该模式决定上游，`transport` 和
+`socket_path` 不会改变它。
+
 设置 `auto_start_codex_app_server_daemon = true` 后，桥接会在 Codex app-server daemon 未运行时自动启动它；此选项默认关闭。开启后，桥接会在启动 daemon 前按需创建缺失的 `CODEX_HOME` 目录；关闭时不会创建该目录。需要安装支持 `codex app-server daemon start` 的 Codex CLI，该命令已在 Codex CLI 0.162.1 上检查。应使用完整 Codex CLI 安装中的执行文件；只复制单个程序文件，可能无法准备 daemon 所需的包。
 
 桥接使用所选上游传输的健康检查，daemon 正常时保持运行。proxy 因 daemon 不可用退出，或直连 socket 返回 `NotFound` / `ConnectionRefused` 时，后台任务使用所选 `CODEX_HOME` 执行幂等的 `codex app-server daemon start` 命令。权限错误、协议不匹配和超时不会触发启动。启动任务不会阻塞 WebSocket 监听，失败会记录日志，并按 5 秒起、最长 60 秒的指数退避间隔重试。停止桥接不会停止独立运行的 Codex daemon。
@@ -274,6 +292,15 @@ publish_codex_app_server_ws_url_environment = true
 ```
 
 如果已有 `[websocket]`，请在该表中添加或修改字段，不要重复声明表。
+
+设置 `shim_bin = true` 会创建 `~/.codex-app-server-bridge/codex-shim`（Windows
+为 `codex-shim.exe`）。shim 会透传普通 Codex 命令，并将支持的 STDIO
+`app-server` 启动转为 `codex app-server proxy`。设置
+`codex_app_pipes_proxy = true` 可启用该 proxy 使用的浏览器/电脑工具管道转发；
+目前 Windows 和 macOS 支持管道转发，Linux 只记录 warning 并保持关闭。设置
+`publish_shim_codex_cli_path_environment = true` 会为后续进程发布
+`CODEX_CLI_PATH`（需要同时启用 `shim_bin`）。三个选项均默认关闭；管道转发和
+环境变量发布可与 shim 的命令分发分别选择。
 
 修改后重启前台进程，已安装服务执行 `service restart`。要关闭已开启的发布功能，先停止原进程，让它清理自己发布的变量，再设为 `false` 并启动桥接或服务。
 
@@ -444,13 +471,13 @@ sudo /Users/alice/.codex-app-server-bridge/codex-app-server-bridge --user-home /
 | Linux 系统服务 | `sudo journalctl -u codex-app-server-bridge -f` |
 | macOS launchd | `<state_dir>/service.stdout.log` 和 `service.stderr.log` |
 
-`status` 检查实例锁并输出运行状态（包括传输方式）。顶层 `url` 和 `ready` 对应默认监听，`websockets.<name>.url` 和 `websockets.<name>.ready` 对应各具名监听；URL 中包含实际分配的端口，包括动态端口。`service status` 查询操作系统启动项或服务状态。服务处于运行状态并不意味着 Codex 上游已经就绪，仍需查看 `status` 中对应监听的 `ready` 字段。
+`status` 检查实例锁并输出运行状态（包括 app-server 模式和传输方式）。顶层 `url` 和 `ready` 对应默认监听，`websockets.<name>.url` 和 `websockets.<name>.ready` 对应各具名监听；URL 中包含实际分配的端口，包括动态端口。`service status` 查询操作系统启动项或服务状态。服务处于运行状态并不意味着 Codex 上游已经就绪，仍需查看 `status` 中对应监听的 `ready` 字段。
 
 ## 协议与访问范围
 
-默认实现依据 Codex 的 `app-server proxy`：[`stdio-to-uds`](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/stdio-to-uds) 在 proxy STDIO 与 Codex 控制端点之间转发原始字节，[`unix_socket.rs`](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-transport/src/transport/unix_socket.rs) 负责 daemon 侧 WebSocket 协议。因此默认采用 **WebSocket over TCP ↔ WebSocket over proxy STDIO**，不依赖 socket 文件名。设置 `transport = "socket"` 时，使用兼容路径 **WebSocket over TCP ↔ WebSocket over UDS**。两种模式都不会将上游解析为逐行 JSON 文本。
+默认实现依据 Codex 的 `app-server proxy`：[`stdio-to-uds`](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/stdio-to-uds) 在 proxy STDIO 与 Codex 控制端点之间转发原始字节，[`unix_socket.rs`](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-transport/src/transport/unix_socket.rs) 负责 daemon 侧 WebSocket 协议。因此默认采用 **WebSocket over TCP ↔ WebSocket over proxy STDIO**，不依赖 socket 文件名。设置 `transport = "socket"` 时，使用兼容路径 **WebSocket over TCP ↔ WebSocket over UDS**。桥接上游路径保留 WebSocket framing，不解析 JSONL；可选的 `codex-shim` 才是桌面 STDIO 客户端的 JSONL 边界，会把两侧 JSONL 消息转换为所选上游的 WebSocket 文本消息。
 
-每个客户端连接对应一个独立的上游连接；proxy 模式会为该连接启动并回收一个 `codex app-server proxy` 子进程，转发文本和二进制消息。上游进程或端点关闭时，已有会话可能断开；桥接会重新检测可用性，但客户端仍须自己重连并重新建立所需的 Codex 会话，不会自动重放请求。
+每个客户端连接对应一个独立的上游连接；proxy 模式会为该连接启动并回收一个 `codex app-server proxy` 子进程，转发文本和二进制消息。managed 模式监督一个原生 Unix socket app-server，可接受独立的 WebSocket 会话。上游进程或端点关闭时，已有会话可能断开；桥接会重新检测可用性，但客户端仍须自己重连并重新建立所需的 Codex 会话，不会自动重放请求。
 
 只监听 loopback 地址，只接受根路径 `/`，拒绝查询参数和带 `Origin` 的握手；`Host` 必须与发布的 URL 一致。不会转发 `/daemon/shutdown` 等其他路径。浏览器页面连接会被拒绝，应使用原生 WebSocket 客户端。
 

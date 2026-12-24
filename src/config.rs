@@ -15,9 +15,18 @@ pub const EXAMPLE: &str = r#"# ~/.codex-app-server-bridge/config.toml
 # Connect through `codex app-server proxy` over STDIO. Set transport = "socket"
 # only when direct control-socket compatibility is required.
 transport = "proxy"
+# Manage the native WebSocket Unix-socket app-server in the bridge, or use the
+# Codex daemon. The daemon mode is the default and preserves existing behavior.
+app_server_mode = "daemon"
 # socket_path = "~/.codex/app-server-control/app-server-control.sock"
 # Opt in to starting the Codex app-server daemon when it is not running.
 auto_start_codex_app_server_daemon = false
+# Create the codex-shim executable for app-server STDIO clients.
+shim_bin = false
+# Proxy ChatGPT browser/computer-use pipes through the bridge when supported.
+codex_app_pipes_proxy = false
+# Publish CODEX_CLI_PATH to future user processes when shim_bin is enabled.
+publish_shim_codex_cli_path_environment = false
 # Optional Codex executable; otherwise discover it from PATH/common install locations.
 # codex_path = "/absolute/path/to/codex"
 # Upstream health checks are shared by all listeners.
@@ -64,7 +73,11 @@ pub struct Config {
     pub codex_home: Option<PathBuf>,
     pub codex_path: Option<PathBuf>,
     pub transport: Transport,
+    pub app_server_mode: AppServerMode,
     pub auto_start_codex_app_server_daemon: bool,
+    pub shim_bin: bool,
+    pub codex_app_pipes_proxy: bool,
+    pub publish_shim_codex_cli_path_environment: bool,
     pub socket_path: Option<PathBuf>,
     pub user_home: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
@@ -132,13 +145,25 @@ pub enum Transport {
     Socket,
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppServerMode {
+    Managed,
+    #[default]
+    Daemon,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             codex_home: None,
             codex_path: None,
             transport: Transport::default(),
+            app_server_mode: AppServerMode::default(),
             auto_start_codex_app_server_daemon: false,
+            shim_bin: false,
+            codex_app_pipes_proxy: false,
+            publish_shim_codex_cli_path_environment: false,
             socket_path: None,
             user_home: None,
             state_dir: None,
@@ -193,6 +218,7 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub config: Config,
+    pub config_path: PathBuf,
     pub user_home: PathBuf,
     pub codex_home: PathBuf,
     pub socket_path: Option<PathBuf>,
@@ -215,7 +241,9 @@ impl Settings {
             }
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
-        Self::from_config(config, user_home, codex_home, port, true)
+        let mut settings = Self::from_config(config, user_home, codex_home, port, true)?;
+        settings.config_path = path;
+        Ok(settings)
     }
 
     pub fn from_config(
@@ -260,7 +288,8 @@ impl Settings {
                     .unwrap_or(&codex_home.join("app-server-control/app-server-control.sock")),
                 &user_home,
             )?;
-            if config.auto_start_codex_app_server_daemon
+            if config.app_server_mode == AppServerMode::Daemon
+                && config.auto_start_codex_app_server_daemon
                 && path != codex_home.join("app-server-control/app-server-control.sock")
             {
                 bail!(
@@ -340,6 +369,7 @@ impl Settings {
         config.state_dir = Some(state_dir.clone());
         Ok(Self {
             config,
+            config_path: user_home.join(".codex-app-server-bridge/config.toml"),
             user_home,
             codex_home,
             socket_path,

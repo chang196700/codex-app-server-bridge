@@ -2,7 +2,7 @@
 
 English | [简体中文](README_ZH.md)
 
-A Rust program that exposes Codex app-server at `ws://127.0.0.1:<port>/`. By default it starts one `codex app-server proxy` process per WebSocket client and carries the proxy's STDIO byte stream over WebSocket; it does not depend on Codex's control-socket path. An optional direct `socket` transport is available for compatibility. It can optionally set the user environment variable `CODEX_APP_SERVER_WS_URL`; this is disabled by default.
+A Rust program that exposes Codex app-server at `ws://127.0.0.1:<port>/`. In the default `app_server_mode = "daemon"`, it starts one `codex app-server proxy` process per WebSocket client and carries the proxy's STDIO byte stream over WebSocket; it does not depend on Codex's control-socket path. `app_server_mode = "managed"` starts and supervises Codex's native WebSocket Unix-socket server at `~/.codex-app-server-bridge/codex-app-server-managed.sock`. An optional direct `socket` transport is available for daemon compatibility. It can optionally set the user environment variable `CODEX_APP_SERVER_WS_URL`; this is disabled by default.
 
 Supports Windows, macOS, and Linux, with multiple WebSocket listeners, fixed or dynamic ports, and background services or login startup. It can optionally start the Codex app-server daemon when it is not running; this is disabled by default. In the default proxy mode, Codex owns discovery and lifecycle of its control endpoint.
 
@@ -110,10 +110,18 @@ If `~/.codex-app-server-bridge` is still a legacy TOML file, selecting the defau
 # depend on Codex's control-socket path. Set `transport = "socket"` only for direct access.
 transport = "proxy"
 
+# Upstream lifecycle: "daemon" keeps the existing Codex daemon behavior;
+# "managed" lets this bridge launch `codex app-server --listen unix://...`.
+# The default is "daemon".
+app_server_mode = "daemon"
+
 # Used only when transport = "socket"; defaults to this path under codex_home
 # socket_path = "~/.codex/app-server-control/app-server-control.sock"
 
 auto_start_codex_app_server_daemon = false  # Start an unavailable daemon; disabled by default
+shim_bin = false                             # Create the codex-shim executable; disabled by default
+codex_app_pipes_proxy = false                # Proxy ChatGPT browser/computer-use pipes; disabled by default
+publish_shim_codex_cli_path_environment = false # Publish CODEX_CLI_PATH for shim clients; disabled by default
 # Optional; omit to find Codex on PATH or in common installation locations
 # codex_path = "/absolute/path/to/codex"
 
@@ -167,7 +175,8 @@ Configuration precedence:
 | Configuration file | `--config`; otherwise `.codex-app-server-bridge/config.toml` under `--user-home`, or the current OS user's home directory when omitted |
 | User home directory | `--user-home` → TOML `user_home` → the current OS user's home directory |
 | Codex directory | `--codex-home` → TOML `codex_home` → the `CODEX_HOME` environment variable → `.codex` in the selected user's home directory |
-| Upstream transport | TOML `transport` → `proxy` (Codex `app-server proxy` over STDIO) |
+| App-server mode | TOML `app_server_mode` → `daemon` by default; `managed` supervises a bridge-owned Unix-socket app-server |
+| Upstream transport | TOML `transport` → `proxy` (Codex `app-server proxy` over STDIO) in daemon mode |
 | Socket path | Used only when `transport = "socket"`; TOML `socket_path` → `<codex_home>/app-server-control/app-server-control.sock` |
 | Codex executable | TOML `codex_path` → automatic detection on `PATH` and in common installation locations |
 | Default listener port | `--port` → TOML `websocket.port` → `0`; named listener ports come from `websockets.<name>.port` |
@@ -186,6 +195,7 @@ codex-app-server-bridge config get websockets.tools.port
 codex-app-server-bridge config set websockets.tools.auth_token_file '~/.codex-app-server-bridge/tools.token'
 codex-app-server-bridge config get websockets.tools.auth_token_file
 codex-app-server-bridge config set transport proxy
+codex-app-server-bridge config set app_server_mode managed
 codex-app-server-bridge config set socket_path '~/.codex/app-server-control/app-server-control.sock'
 codex-app-server-bridge config get auto_start_codex_app_server_daemon
 codex-app-server-bridge config get codex_path
@@ -250,6 +260,16 @@ Tokens are not included in WebSocket URLs, runtime status, or published environm
 
 ## Start the Codex daemon automatically
 
+The default `app_server_mode = "daemon"` keeps the existing behavior: WebSocket
+connections use the configured proxy or control socket, and
+`auto_start_codex_app_server_daemon` optionally starts the independent Codex
+daemon. Set `app_server_mode = "managed"` when the bridge should own the
+app-server process instead. In managed mode it launches
+`codex app-server --listen unix://...` and supervises it at
+`~/.codex-app-server-bridge/codex-app-server-managed.sock`. This keeps the
+server native WebSocket framing and supports independent client sessions. The `transport` and
+`socket_path` settings do not select the upstream in managed mode.
+
 Set `auto_start_codex_app_server_daemon = true` to let the bridge start an unavailable Codex app-server daemon. The option defaults to `false`. When enabled, the bridge creates a missing `CODEX_HOME` directory as needed before starting the daemon; it does not create that directory when the option is disabled. Install a Codex CLI version that supports `codex app-server daemon start`; the command has been checked with Codex CLI 0.162.1. Use the executable from a complete Codex CLI installation: copying only a standalone executable may leave it unable to prepare the daemon package.
 
 The bridge runs its configured upstream health check. A healthy daemon is left running. If the proxy exits because the daemon is unavailable, or a direct socket connection returns `NotFound` or `ConnectionRefused`, a background worker runs the idempotent `codex app-server daemon start` command with the selected `CODEX_HOME`. Permission errors, protocol mismatches, and timeouts do not trigger a start. Startup attempts do not block the WebSocket listener; failures are logged and retried with an exponential delay from 5 to 60 seconds. Stopping the bridge does not stop the independent Codex daemon.
@@ -274,6 +294,17 @@ publish_codex_app_server_ws_url_environment = true
 ```
 
 If `[websocket]` already exists, add or update the field in that table instead of creating a second table.
+
+Set `shim_bin = true` to create `~/.codex-app-server-bridge/codex-shim` (or
+`codex-shim.exe` on Windows). The shim forwards ordinary Codex commands and
+routes supported STDIO `app-server` launches through `codex app-server proxy`.
+Set `codex_app_pipes_proxy = true` to enable the browser/computer-use pipe
+bridge used by that proxy. Pipe forwarding is currently supported on Windows
+and macOS; Linux logs a warning and leaves the feature disabled. Set
+`publish_shim_codex_cli_path_environment = true` to publish `CODEX_CLI_PATH`
+for future processes when `shim_bin` is enabled. Each option is disabled by
+default; pipe forwarding and environment publication can be selected
+separately from the shim's command dispatch.
 
 After changing it, restart the foreground process or run `service restart` for an installed service. To disable an enabled publisher, first stop the old process so it can remove the variable it published, then set the option to `false` and start the bridge or service.
 
@@ -446,13 +477,13 @@ The configuration file is `/Library/LaunchDaemons/io.codex.app-server-bridge.pli
 | Linux system service | `sudo journalctl -u codex-app-server-bridge -f` |
 | macOS launchd | `<state_dir>/service.stdout.log` and `service.stderr.log` |
 
-`status` checks the instance lock and reports runtime state, including the selected transport. Its top-level `url` and `ready` describe the default listener; `websockets.<name>.url` and `websockets.<name>.ready` describe each named listener. These URLs include the actual assigned ports, including dynamic ports. `service status` queries the OS startup entry or service status. A running service does not necessarily mean the Codex upstream is ready; check the listener's `ready` field from `status`.
+`status` checks the instance lock and reports runtime state, including the selected app-server mode and transport. Its top-level `url` and `ready` describe the default listener; `websockets.<name>.url` and `websockets.<name>.ready` describe each named listener. These URLs include the actual assigned ports, including dynamic ports. `service status` queries the OS startup entry or service status. A running service does not necessarily mean the Codex upstream is ready; check the listener's `ready` field from `status`.
 
 ## Protocol and access
 
-The default implementation follows Codex's `app-server proxy`: [`stdio-to-uds`](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/stdio-to-uds) forwards raw bytes between proxy STDIO and Codex's control endpoint, while [`unix_socket.rs`](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-transport/src/transport/unix_socket.rs) handles the daemon-side WebSocket protocol. This bridge therefore uses **WebSocket over TCP ↔ WebSocket over proxy STDIO** by default and does not depend on a socket filename. With `transport = "socket"`, it uses the compatibility path **WebSocket over TCP ↔ WebSocket over UDS**. Neither mode parses the upstream as line-delimited JSON.
+The default implementation follows Codex's `app-server proxy`: [`stdio-to-uds`](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/stdio-to-uds) forwards raw bytes between proxy STDIO and Codex's control endpoint, while [`unix_socket.rs`](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-transport/src/transport/unix_socket.rs) handles the daemon-side WebSocket protocol. This bridge therefore uses **WebSocket over TCP ↔ WebSocket over proxy STDIO** by default and does not depend on a socket filename. With `transport = "socket"`, it uses the compatibility path **WebSocket over TCP ↔ WebSocket over UDS**. The bridge's upstream paths preserve WebSocket framing and do not parse JSONL. The optional `codex-shim` is the JSONL boundary for desktop STDIO clients: it upgrades to the selected upstream WebSocket and converts each JSONL message to a WebSocket text message in both directions.
 
-Each client connection has its own upstream connection; proxy mode starts and reaps one `codex app-server proxy` process for that client. Existing sessions may disconnect when the upstream process or endpoint closes. The bridge detects when it becomes available again, but clients must reconnect and reestablish any required Codex session themselves. Requests are not automatically replayed.
+Each client connection has its own upstream connection; proxy mode starts and reaps one `codex app-server proxy` process for that client. Managed mode supervises one native Unix-socket app-server that can accept independent WebSocket sessions. Existing sessions may disconnect when the upstream process or endpoint closes. The bridge detects when it becomes available again, but clients must reconnect and reestablish any required Codex session themselves. Requests are not automatically replayed.
 
 The bridge listens only on loopback addresses and accepts only the root path `/`. It rejects query parameters and handshakes containing `Origin`; `Host` must match the published URL. Other paths, such as `/daemon/shutdown`, are not forwarded. Connections from browser pages are rejected; use a native WebSocket client.
 

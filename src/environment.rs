@@ -13,6 +13,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VARIABLE: &str = "CODEX_APP_SERVER_WS_URL";
+/// Environment variable used by Codex clients to locate the real CLI when a
+/// `codex-shim` executable is on PATH.
+pub const SHIM_CLI_VARIABLE: &str = "CODEX_CLI_PATH";
 const FILE_HEADER: &str = "# Managed by codex-app-server-bridge.\n";
 #[cfg(unix)]
 const HOOK_START: &str = "# >>> codex-app-server-bridge >>>";
@@ -28,6 +31,7 @@ pub struct Publisher {
     #[cfg(unix)]
     session_pending: bool,
     url: Option<String>,
+    shim_cli_path: Option<String>,
 }
 
 impl Publisher {
@@ -39,6 +43,11 @@ impl Publisher {
             .and_then(|text| text.strip_prefix(FILE_HEADER).map(str::to_owned))
             .map(|text| text.trim_end_matches('\n').to_owned())
             .filter(|url| validate_url(url).is_ok());
+        let shim_cli_path = fs::read_to_string(state_dir.join("published-shim-cli-path"))
+            .ok()
+            .and_then(|text| text.strip_prefix(FILE_HEADER).map(str::to_owned))
+            .map(|text| text.trim_end_matches('\n').to_owned())
+            .filter(|path| validate_cli_path(path).is_ok() && Path::new(path).is_absolute());
         #[cfg(not(unix))]
         let _ = user_home;
         #[cfg(not(windows))]
@@ -52,6 +61,7 @@ impl Publisher {
             #[cfg(unix)]
             session_pending: false,
             url,
+            shim_cli_path,
         }
     }
 
@@ -66,7 +76,13 @@ impl Publisher {
             bail!("environment user home must be absolute");
         }
         if self.url.as_deref().is_some_and(|old| old != url) {
-            self.clear()?;
+            let old = self.url.clone().expect("checked above");
+            self.clear_url_os(&old)?;
+            remove_if_equal(
+                &self.state_dir.join("published-url"),
+                &format!("{FILE_HEADER}{old}\n"),
+            )?;
+            self.url = None;
         }
         // Write the ownership record first: recovery compares the actual
         // destination value before removing anything, even after a crash.
@@ -75,10 +91,7 @@ impl Publisher {
             format!("{FILE_HEADER}{url}\n").as_bytes(),
         )?;
         self.url = Some(url.to_owned());
-        #[cfg(windows)]
-        self.publish_windows(url)?;
-        #[cfg(unix)]
-        self.publish_unix(url)?;
+        self.publish_os_environment()?;
         tracing::info!(
             url,
             variable = VARIABLE,
@@ -87,25 +100,84 @@ impl Publisher {
         Ok(())
     }
 
+    /// Publish the real Codex executable path for `codex-shim` clients.
+    ///
+    /// This value has an ownership record independent from the WebSocket URL,
+    /// so either feature can be enabled and cleaned up without disturbing the
+    /// other one.
+    pub fn publish_shim_codex_cli_path(&mut self, path: &Path) -> Result<()> {
+        if !self.state_dir.is_absolute() {
+            bail!("environment state directory must be absolute");
+        }
+        if !path.is_absolute() {
+            bail!("CODEX_CLI_PATH must be an absolute executable path");
+        }
+        let path = path
+            .to_str()
+            .context("CODEX_CLI_PATH must be valid UTF-8")?;
+        validate_cli_path(path)?;
+        if self.shim_cli_path.as_deref() == Some(path) {
+            self.publish_os_environment()?;
+            return Ok(());
+        }
+        if self.shim_cli_path.is_some() {
+            self.clear_shim_codex_cli_path()?;
+        }
+        atomic_write(
+            &self.state_dir.join("published-shim-cli-path"),
+            format!("{FILE_HEADER}{path}\n").as_bytes(),
+        )?;
+        self.shim_cli_path = Some(path.to_owned());
+        self.publish_os_environment()?;
+        tracing::info!(
+            path,
+            variable = SHIM_CLI_VARIABLE,
+            "published shim CLI path"
+        );
+        Ok(())
+    }
+
     /// Remove only a value (or file) which still matches this bridge's URL.
     /// User changes and other applications' values are preserved.
     pub fn clear(&mut self) -> Result<()> {
-        let Some(url) = self.url.as_deref() else {
+        self.clear_url()?;
+        if self.shim_cli_path.is_some() {
+            self.clear_shim_codex_cli_path()?;
+        }
+        #[cfg(unix)]
+        {
+            self.session_pending = false;
+        }
+        Ok(())
+    }
+
+    /// Remove only the published WebSocket URL, preserving a separately
+    /// published `CODEX_CLI_PATH` value.
+    pub fn clear_url(&mut self) -> Result<()> {
+        let Some(url) = self.url.clone() else {
             return Ok(());
         };
-        #[cfg(windows)]
-        self.clear_windows(url)?;
-        #[cfg(unix)]
-        self.clear_unix(url)?;
+        self.clear_url_os(&url)?;
         remove_if_equal(
             &self.state_dir.join("published-url"),
             &format!("{FILE_HEADER}{url}\n"),
         )?;
         self.url = None;
-        #[cfg(unix)]
-        {
-            self.session_pending = false;
-        }
+        Ok(())
+    }
+
+    /// Remove the published `CODEX_CLI_PATH` value if it is still owned by
+    /// this bridge instance.
+    pub fn clear_shim_codex_cli_path(&mut self) -> Result<()> {
+        let Some(path) = self.shim_cli_path.clone() else {
+            return Ok(());
+        };
+        self.clear_shim_cli_os(&path)?;
+        remove_if_equal(
+            &self.state_dir.join("published-shim-cli-path"),
+            &format!("{FILE_HEADER}{path}\n"),
+        )?;
+        self.shim_cli_path = None;
         Ok(())
     }
 
@@ -115,11 +187,44 @@ impl Publisher {
     /// a two-second timeout, and the macOS domain lookup uses several commands.
     pub fn refresh_session(&mut self) {
         #[cfg(unix)]
-        if self.session_pending
-            && let Some(url) = self.url.as_deref()
-        {
-            self.session_pending = !update_session_environment(Some(url));
+        if self.session_pending {
+            let mut success = true;
+            if let Some(url) = self.url.as_deref() {
+                success &= update_session_environment(Some(url));
+            }
+            if let Some(path) = self.shim_cli_path.as_deref() {
+                success &= update_session_cli_environment(Some(path));
+            }
+            self.session_pending = !success;
         }
+    }
+
+    fn publish_os_environment(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        self.publish_windows()?;
+        #[cfg(unix)]
+        self.publish_unix()?;
+        Ok(())
+    }
+
+    fn clear_url_os(&self, url: &str) -> Result<()> {
+        #[cfg(windows)]
+        self.clear_windows(url)?;
+        #[cfg(unix)]
+        self.clear_unix(url)?;
+        #[cfg(not(any(windows, unix)))]
+        let _ = url;
+        Ok(())
+    }
+
+    fn clear_shim_cli_os(&self, path: &str) -> Result<()> {
+        #[cfg(windows)]
+        self.clear_shim_windows(path)?;
+        #[cfg(unix)]
+        self.clear_shim_unix(path)?;
+        #[cfg(not(any(windows, unix)))]
+        let _ = path;
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -128,8 +233,22 @@ impl Publisher {
     }
 
     #[cfg(unix)]
-    fn shell_contents(url: &str) -> String {
-        format!("{FILE_HEADER}export {VARIABLE}={}\n", shell_quote(url))
+    fn shell_contents(url: Option<&str>, shim_cli_path: Option<&str>) -> String {
+        let mut contents = FILE_HEADER.to_owned();
+        if let Some(url) = url {
+            contents.push_str(&format!("export {VARIABLE}={}\n", shell_quote(url)));
+        }
+        if let Some(path) = shim_cli_path {
+            contents.push_str(&format!(
+                "export {SHIM_CLI_VARIABLE}={}\n",
+                shell_quote(path)
+            ));
+        }
+        if contents == FILE_HEADER {
+            String::new()
+        } else {
+            contents
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -139,9 +258,21 @@ impl Publisher {
     }
 
     #[cfg(target_os = "linux")]
-    fn environment_d_contents(url: &str) -> String {
-        // validate_url excludes expansion, quoting and comment metacharacters.
-        format!("{FILE_HEADER}{VARIABLE}={url}\n")
+    fn environment_d_contents(url: Option<&str>, shim_cli_path: Option<&str>) -> String {
+        // URL values use a restricted alphabet; executable paths are absolute
+        // and reject line breaks, so each assignment remains one line.
+        let mut contents = FILE_HEADER.to_owned();
+        if let Some(url) = url {
+            contents.push_str(&format!("{VARIABLE}={url}\n"));
+        }
+        if let Some(path) = shim_cli_path {
+            contents.push_str(&format!("{SHIM_CLI_VARIABLE}={path}\n"));
+        }
+        if contents == FILE_HEADER {
+            String::new()
+        } else {
+            contents
+        }
     }
 
     #[cfg(unix)]
@@ -177,28 +308,39 @@ impl Publisher {
     }
 
     #[cfg(unix)]
-    fn publish_unix(&mut self, url: &str) -> Result<()> {
+    fn publish_unix(&mut self) -> Result<()> {
         let hook = self.shell_hook()?;
-        atomic_write(&self.shell_path(), Self::shell_contents(url).as_bytes())?;
+        let shell = Self::shell_contents(self.url.as_deref(), self.shim_cli_path.as_deref());
+        atomic_write(&self.shell_path(), shell.as_bytes())?;
         #[cfg(target_os = "linux")]
         atomic_write(
             &self.environment_d_path(),
-            Self::environment_d_contents(url).as_bytes(),
+            Self::environment_d_contents(self.url.as_deref(), self.shim_cli_path.as_deref())
+                .as_bytes(),
         )?;
         for path in self.shell_profiles() {
             if let Err(error) = install_hook(&path, &hook) {
                 tracing::warn!(path = %path.display(), %error, "could not install shell environment hook; source environment.sh manually");
             }
         }
-        self.session_pending = !update_session_environment(Some(url));
+        let mut success = true;
+        if let Some(url) = self.url.as_deref() {
+            success &= update_session_environment(Some(url));
+        }
+        if let Some(path) = self.shim_cli_path.as_deref() {
+            success &= update_session_cli_environment(Some(path));
+        }
+        self.session_pending = !success;
         Ok(())
     }
 
     #[cfg(unix)]
-    fn clear_unix(&self, url: &str) -> Result<()> {
+    fn clear_unix(&self, old_url: &str) -> Result<()> {
         // Clean each independent destination even if one file is unavailable.
         let mut first_error = None;
-        let shell_owned = match remove_if_equal(&self.shell_path(), &Self::shell_contents(url)) {
+        let old_shell = Self::shell_contents(Some(old_url), self.shim_cli_path.as_deref());
+        let new_shell = Self::shell_contents(None, self.shim_cli_path.as_deref());
+        let shell_owned = match replace_if_equal(&self.shell_path(), &old_shell, &new_shell) {
             Ok(owned) => owned,
             Err(error) => {
                 first_error = Some(error);
@@ -206,13 +348,14 @@ impl Publisher {
             }
         };
         #[cfg(target_os = "linux")]
-        if let Err(error) = remove_if_equal(
+        if let Err(error) = replace_if_equal(
             &self.environment_d_path(),
-            &Self::environment_d_contents(url),
+            &Self::environment_d_contents(Some(old_url), self.shim_cli_path.as_deref()),
+            &Self::environment_d_contents(None, self.shim_cli_path.as_deref()),
         ) {
             first_error.get_or_insert(error);
         }
-        if shell_owned {
+        if shell_owned && new_shell.is_empty() {
             match self.shell_hook() {
                 Ok(hook) => {
                     for path in self.shell_profiles() {
@@ -226,7 +369,48 @@ impl Publisher {
                 }
             }
         }
-        clear_session_environment_if_equal(url);
+        clear_session_environment_if_equal(old_url);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn clear_shim_unix(&self, old_path: &str) -> Result<()> {
+        let mut first_error = None;
+        let old_shell = Self::shell_contents(self.url.as_deref(), Some(old_path));
+        let new_shell = Self::shell_contents(self.url.as_deref(), None);
+        let shell_owned = match replace_if_equal(&self.shell_path(), &old_shell, &new_shell) {
+            Ok(owned) => owned,
+            Err(error) => {
+                first_error = Some(error);
+                false
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Err(error) = replace_if_equal(
+            &self.environment_d_path(),
+            &Self::environment_d_contents(self.url.as_deref(), Some(old_path)),
+            &Self::environment_d_contents(self.url.as_deref(), None),
+        ) {
+            first_error.get_or_insert(error);
+        }
+        if shell_owned && new_shell.is_empty() {
+            match self.shell_hook() {
+                Ok(hook) => {
+                    for path in self.shell_profiles() {
+                        if let Err(error) = remove_hook(&path, &hook) {
+                            tracing::warn!(path = %path.display(), %error, "could not remove shell environment hook");
+                        }
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        clear_session_cli_environment_if_equal(old_path);
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -253,10 +437,16 @@ impl Publisher {
     }
 
     #[cfg(windows)]
-    fn publish_windows(&self, url: &str) -> Result<()> {
-        self.registry_environment()?
-            .set_value(VARIABLE, &url)
-            .context("set the user's CODEX_APP_SERVER_WS_URL registry value")?;
+    fn publish_windows(&self) -> Result<()> {
+        let key = self.registry_environment()?;
+        if let Some(url) = self.url.as_deref() {
+            key.set_value(VARIABLE, &url)
+                .context("set the user's CODEX_APP_SERVER_WS_URL registry value")?;
+        }
+        if let Some(path) = self.shim_cli_path.as_deref() {
+            key.set_value(SHIM_CLI_VARIABLE, &path)
+                .context("set the user's CODEX_CLI_PATH registry value")?;
+        }
         broadcast_environment_change();
         Ok(())
     }
@@ -276,6 +466,24 @@ impl Publisher {
         }
         Ok(())
     }
+
+    #[cfg(windows)]
+    fn clear_shim_windows(&self, path: &str) -> Result<()> {
+        let key = self.registry_environment()?;
+        match key.get_value::<String, _>(SHIM_CLI_VARIABLE) {
+            Ok(current) if current == path => {
+                key.delete_value(SHIM_CLI_VARIABLE)
+                    .context("remove the bridge's CODEX_CLI_PATH environment value")?;
+                broadcast_environment_change();
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("read the user's CODEX_CLI_PATH environment value");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_url(url: &str) -> Result<()> {
@@ -289,6 +497,13 @@ fn validate_url(url: &str) -> Result<()> {
             .all(|byte| byte.is_ascii_alphanumeric() || b":/.[]_-%".contains(&byte))
     {
         bail!("invalid WebSocket listener URL for environment publication: {url:?}");
+    }
+    Ok(())
+}
+
+fn validate_cli_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.contains(['\r', '\n', '\0']) {
+        bail!("invalid CODEX_CLI_PATH environment value");
     }
     Ok(())
 }
@@ -430,6 +645,28 @@ fn remove_if_equal(path: &Path, expected: &str) -> Result<bool> {
         return Ok(false);
     }
     fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+    Ok(true)
+}
+
+/// Replace a file only while it still contains the exact contents published
+/// by this bridge. An empty replacement removes the file, which keeps the
+/// existing cleanup semantics for the final owned variable.
+#[cfg(unix)]
+fn replace_if_equal(path: &Path, expected: &str, replacement: &str) -> Result<bool> {
+    refuse_symlink(path)?;
+    let actual = match fs::read(path) {
+        Ok(actual) => actual,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    if actual != expected.as_bytes() {
+        return Ok(false);
+    }
+    if replacement.is_empty() {
+        fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+    } else {
+        atomic_write(path, replacement.as_bytes())?;
+    }
     Ok(true)
 }
 
@@ -615,13 +852,73 @@ fn clear_session_environment_if_equal(url: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn update_session_cli_environment(path: Option<&str>) -> bool {
+    let mut command = session_command();
+    match path {
+        Some(path) => {
+            command
+                .arg("set-environment")
+                .arg(format!("{SHIM_CLI_VARIABLE}={path}"));
+        }
+        None => {
+            command.arg("unset-environment").arg(SHIM_CLI_VARIABLE);
+        }
+    }
+    run_session_command(&mut command).is_some()
+}
+
+#[cfg(target_os = "macos")]
+fn update_session_cli_environment(path: Option<&str>) -> bool {
+    let mut command = session_command();
+    match path {
+        Some(path) => {
+            command.arg("setenv").arg(SHIM_CLI_VARIABLE).arg(path);
+        }
+        None => {
+            command.arg("unsetenv").arg(SHIM_CLI_VARIABLE);
+        }
+    }
+    run_session_command(&mut command).is_some()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn clear_session_cli_environment_if_equal(path: &str) {
+    let mut command = session_command();
+    #[cfg(target_os = "linux")]
+    command.arg("show-environment");
+    #[cfg(target_os = "macos")]
+    command.arg("getenv").arg(SHIM_CLI_VARIABLE);
+    let Some(output) = run_session_command(&mut command) else {
+        return;
+    };
+    let output = String::from_utf8_lossy(&output.stdout);
+    #[cfg(target_os = "linux")]
+    let matches = output
+        .lines()
+        .any(|line| line == format!("{SHIM_CLI_VARIABLE}={path}"));
+    #[cfg(target_os = "macos")]
+    let matches = output.trim_end_matches(['\r', '\n']) == path;
+    if matches {
+        update_session_cli_environment(None);
+    }
+}
+
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn update_session_environment(_url: Option<&str>) -> bool {
     true
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn update_session_cli_environment(_path: Option<&str>) -> bool {
+    true
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn clear_session_environment_if_equal(_url: &str) {}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn clear_session_cli_environment_if_equal(_path: &str) {}
 
 #[cfg(windows)]
 fn broadcast_environment_change() {

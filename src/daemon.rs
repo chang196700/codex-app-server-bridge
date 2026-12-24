@@ -1,6 +1,10 @@
 //! Opt-in supervision of Codex's independently managed app-server daemon.
 
-use crate::{codex_path, config::Settings};
+use crate::{
+    codex_path,
+    config::{AppServerMode, Settings},
+    tools_pipe,
+};
 use anyhow::{Context, Result, bail};
 use std::{
     fs::File,
@@ -59,6 +63,9 @@ impl State {
 /// This worker is independent of socket readiness probing and client handling.
 /// The daemon belongs to Codex and is not stopped when this worker exits.
 pub async fn run(settings: Arc<Settings>, mut health: watch::Receiver<State>) {
+    if settings.config.app_server_mode == AppServerMode::Managed {
+        return;
+    }
     if !settings.config.auto_start_codex_app_server_daemon {
         return;
     }
@@ -121,7 +128,7 @@ async fn start(settings: &Settings) -> Result<()> {
         );
     }
     command
-        .args(["app-server", "daemon", "start"])
+        .args(["app-server"])
         .env("CODEX_HOME", &settings.codex_home)
         .env("HOME", &settings.user_home)
         .env_remove("CODEX_APP_SERVER_WS_URL")
@@ -130,6 +137,38 @@ async fn start(settings: &Settings) -> Result<()> {
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .kill_on_drop(true);
+    if settings.config.shim_bin {
+        let shim_path =
+            settings
+                .user_home
+                .join(".codex-app-server-bridge")
+                .join(if cfg!(windows) {
+                    "codex-shim.exe"
+                } else {
+                    "codex-shim"
+                });
+        command.env("CODEX_CLI_PATH", shim_path);
+    }
+    if settings.config.codex_app_pipes_proxy {
+        if cfg!(target_os = "linux") {
+            tracing::warn!(
+                "codex app tool pipe proxy is unsupported on Linux; daemon will start without pipe overrides"
+            );
+        } else {
+            let browser = tools_pipe::browser_daemon_endpoint(&settings.user_home);
+            command.env("CODEX_APP_TOOLS_PIPE_PATH", browser);
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let computer = tools_pipe::computer_daemon_endpoint(&settings.user_home);
+                let computer = toml::Value::String(computer.to_string_lossy().into_owned());
+                let computer =
+                    format!("mcp_servers.node_repl.env.SKY_CUA_NATIVE_PIPE_DIRECTORY={computer}");
+                let enabled = "mcp_servers.node_repl.env.SKY_CUA_NATIVE_PIPE=\"1\"";
+                command.args(["-c", enabled, "-c"]).arg(computer);
+            }
+        }
+    }
+    command.args(["daemon", "start"]);
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     tracing::info!(codex = %executable.display(), codex_home = %settings.codex_home.display(), "Codex app-server unavailable; starting daemon");
